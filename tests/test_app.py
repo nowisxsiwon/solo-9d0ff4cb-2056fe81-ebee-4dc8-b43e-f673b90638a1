@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -12,7 +13,37 @@ from app.db import (  # noqa: E402
     init_primary,
     init_replica,
     parse_drop_rules,
+    parse_fail_rules,
 )
+
+
+class CommitCounter:
+    """Connection wrapper counting explicit SQLite write transactions.
+
+    Only top-level ``BEGIN``/``COMMIT`` pairs count: SAVEPOINTs used to
+    isolate individual batches are nested and must not inflate the number of
+    write transactions.
+    """
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.commit_count = 0
+        self._depth = 0
+
+    def execute(self, sql, params=()):
+        token = sql.lstrip().upper()
+        if token.startswith("BEGIN"):
+            if self._depth == 0:
+                self.commit_count += 1
+            self._depth += 1
+        elif token.startswith("COMMIT"):
+            self._depth -= 1
+        elif token.startswith("ROLLBACK") and "TO" not in token:
+            self._depth = max(0, self._depth - 1)
+        return self.conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
 
 
 @pytest.fixture()
@@ -307,3 +338,270 @@ def test_web_seed_creates_five_commits(client):
     client.post("/primary/bulk")
     page = client.get("/")
     assert "#5" in page.get_data(as_text=True)
+
+
+# --------------------------------------------------------------------------
+# Merged write transactions (multi-batch advancement)
+# --------------------------------------------------------------------------
+
+def seed_n_commits(primary, n):
+    """Create ``n`` single-row primary commits (WB2001..)."""
+    for i in range(1, n + 1):
+        core.create_commit(
+            primary,
+            [core.Change(f"WB2{i:03d}", "upsert", "运输中", f"测试-{i}")],
+            note=f"积压批 {i}",
+        )
+
+
+def test_twenty_batches_cost_at_most_two_write_transactions(dbs):
+    primary, replica = dbs
+    seed_n_commits(primary, 20)
+    counter = CommitCounter(replica)
+
+    result = core.advance_many(primary, counter, 20, {})
+
+    assert result.write_transactions == 1
+    assert counter.commit_count <= 2
+    assert len(result.applied_commits) == 20
+    assert core.replica_position(replica)["applied_commit"] == 20
+
+
+def test_advance_many_respects_batch_limit_and_caught_up(dbs):
+    primary, replica = dbs
+    seed_n_commits(primary, 5)
+    first = core.advance_many(primary, replica, 2, {})
+    assert [b.commit_no for b in first.batches] == [1, 2]
+    assert first.write_transactions == 1
+    assert core.replica_position(replica)["applied_commit"] == 2
+
+    rest = core.advance_many(primary, replica, 10, {})
+    assert rest.applied_commits == [3, 4, 5]
+    assert rest.caught_up is True
+    assert core.replica_position(replica)["applied_commit"] == 5
+
+
+def test_apply_log_keeps_commit_no_and_intra_batch_order(dbs):
+    primary, replica = dbs
+    seed(primary)
+    core.advance_many(primary, replica, 5, FAULTS)
+
+    rows = replica.execute(
+        "SELECT commit_no, row_seq, waybill_no FROM apply_log"
+        " ORDER BY commit_no, row_seq"
+    ).fetchall()
+    # Commit 1 has four rows numbered 1..4 in primary log order.
+    commit1 = [(r["row_seq"], r["waybill_no"]) for r in rows if r["commit_no"] == 1]
+    assert commit1 == [
+        (1, "WB1001"),
+        (2, "WB1002"),
+        (3, "WB1003"),
+        (4, "WB1004"),
+    ]
+    # Commit 3 drops WB1008: its line number is simply absent, order retained.
+    commit3 = [(r["row_seq"], r["waybill_no"]) for r in rows if r["commit_no"] == 3]
+    assert commit3 == [(2, "WB1009"), (3, "WB1010")]
+    # The (commit_no, row_seq) pair is unique.
+    pairs = replica.execute(
+        "SELECT commit_no, row_seq, COUNT(*) c FROM apply_log"
+        " GROUP BY commit_no, row_seq HAVING c > 1"
+    ).fetchall()
+    assert pairs == []
+
+
+def test_advance_one_still_works_as_single_batch(dbs):
+    primary, replica = dbs
+    seed(primary)
+    result = core.advance_one(primary, replica, FAULTS)
+    assert result.applied and result.commit_no == 1
+    assert core.replica_position(replica)["applied_commit"] == 1
+
+
+# --------------------------------------------------------------------------
+# Constraint rejection inside a batch
+# --------------------------------------------------------------------------
+
+def test_constraint_failure_rolls_back_only_failed_batch(dbs):
+    primary, replica = dbs
+    seed_n_commits(primary, 6)
+    # Batch 4 rejects one of its rows at the SQLite CHECK constraint.
+    faults = {4: {"WB2004": {"fail": True}}}
+
+    result = core.advance_many(primary, replica, 6, faults)
+
+    blocked = result.blocked
+    assert blocked is not None and blocked.commit_no == 4
+    assert [b.commit_no for b in result.batches if b.ok] == [1, 2, 3]
+    position = core.replica_position(replica)
+    # Position never advanced past the failed batch.
+    assert position["applied_commit"] == 3
+    assert position["last_failed_commit"] == 4
+    assert position["last_failed_waybill"] == "WB2004"
+    # Nothing of batch 4 landed.
+    assert replica.execute(
+        "SELECT COUNT(*) c FROM apply_log WHERE commit_no = 4"
+    ).fetchone()["c"] == 0
+    assert replica.execute(
+        "SELECT COUNT(*) c FROM waybills WHERE waybill_no = 'WB2004'"
+    ).fetchone()["c"] == 0
+    # Earlier batches sharing the same write transaction did land.
+    assert replica.execute(
+        "SELECT COUNT(*) c FROM apply_log WHERE commit_no <= 3"
+    ).fetchone()["c"] == 3
+
+
+def test_resume_starts_from_failed_batch(dbs):
+    primary, replica = dbs
+    seed_n_commits(primary, 4)
+    faults = {4: {"WB2004": {"fail": True}}}
+
+    first = core.advance_many(primary, replica, 4, faults)
+    assert first.blocked.commit_no == 4
+
+    # Fault cleared: the next push resumes exactly at batch 4, no gaps.
+    second = core.advance_many(primary, replica, 4, {})
+    assert second.applied_commits == [4]
+    assert second.blocked is None
+    position = core.replica_position(replica)
+    assert position["applied_commit"] == 4
+    assert position["last_failed_commit"] is None
+    assert replica.execute(
+        "SELECT waybill_no FROM apply_log WHERE commit_no = 4 AND row_seq = 1"
+    ).fetchone()["waybill_no"] == "WB2004"
+
+
+def test_constraint_failure_uses_one_transaction_with_savepoints(dbs):
+    primary, replica = dbs
+    seed_n_commits(primary, 5)
+    faults = {3: {"WB2003": {"fail": True}}}
+    counter = CommitCounter(replica)
+
+    result = core.advance_many(primary, counter, 5, faults)
+
+    assert result.blocked.commit_no == 3
+    # One outer write transaction even though a batch was rolled back.
+    assert counter.commit_count == 1
+    assert result.write_transactions == 1
+
+
+def test_reconcile_works_while_advancement_is_blocked(dbs):
+    primary, replica = dbs
+    seed_n_commits(primary, 6)
+    faults = {4: {"WB2004": {"fail": True}}}
+    core.advance_many(primary, replica, 6, faults)
+
+    # A checkpoint already committed on the replica can be reconciled while
+    # later batches are still blocked.
+    ok = core.reconcile(primary, replica, 3, core.parse_range("WB2001", "WB2999"))
+    assert not ok.pending
+    assert ok.total_problems == 0
+
+    # A checkpoint at or beyond the blocked batch is still pending.
+    pending = core.reconcile(primary, replica, 4, core.parse_range("WB2001", "WB2999"))
+    assert pending.pending
+    assert pending.applied_commit == 3
+
+
+def test_parse_fail_rules():
+    assert parse_fail_rules(None) == {}
+    assert parse_fail_rules("") == {}
+    assert parse_fail_rules('{"6": ["WB1020"]}') == {6: {"WB1020"}}
+
+
+# --------------------------------------------------------------------------
+# HTTP flow for merged advancement and failures
+# --------------------------------------------------------------------------
+
+@pytest.fixture()
+def fail_app(tmp_path):
+    application = create_app(
+        {
+            "TESTING": True,
+            "SECRET_KEY": "test",
+            "PRIMARY_DB": str(tmp_path / "primary.db"),
+            "REPLICA_DB": str(tmp_path / "replica.db"),
+            "DROP_RULES": "",
+            "FAIL_RULES": '{"3": ["WB1008"]}',
+            "AUTO_SEED": False,
+            "FAULTS": None,
+        }
+    )
+    yield application
+
+
+def test_web_advance_reports_blocking_batch_and_resumes(fail_app):
+    client = fail_app.test_client()
+    client.post("/primary/bulk")
+
+    resp = client.post("/replica/advance", data={"steps": "5"}, follow_redirects=True)
+    body = resp.get_data(as_text=True)
+    assert "第 3 批写入被 SQLite 约束拒绝" in body
+    # Batches 1-2 share the failed transaction but must remain effective.
+    assert "前 2 批已生效" in body
+    page = client.get("/").get_data(as_text=True)
+    assert "推进受阻：第 3 批" in page
+    assert "#2" in page
+
+    # Clear the injected failure and resume from batch 3.
+    fail_app.config["FAIL_RULES"] = ""
+    client.post("/replica/advance", data={"steps": "5"}, follow_redirects=True)
+    page = client.get("/").get_data(as_text=True)
+    assert "推进受阻" not in page
+    assert "已追平" in page
+
+
+def test_web_reconcile_during_advancement(fail_app):
+    client = fail_app.test_client()
+    client.post("/primary/bulk")
+    # First push blocks at batch 3; checkpoint 1 is already covered.
+    client.post("/replica/advance", data={"steps": "5"})
+    page = client.get("/reconcile?commit=1&lo=WB1001&hi=WB1012").get_data(as_text=True)
+    assert "已覆盖核对点" in page
+    pending = client.get("/reconcile?commit=4&lo=WB1001&hi=WB1012").get_data(as_text=True)
+    assert "未追到核对点" in pending
+
+
+def test_old_replica_schema_migrates_with_row_seq(tmp_path):
+    """A replica DB created before row_seq existed upgrades without data loss."""
+    db_path = str(tmp_path / "old-replica.db")
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        """
+        CREATE TABLE apply_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            commit_no INTEGER NOT NULL,
+            waybill_no TEXT NOT NULL,
+            op TEXT NOT NULL CHECK (op IN ('upsert','delete')),
+            status TEXT, consignee TEXT
+        );
+        CREATE TABLE waybills (
+            waybill_no TEXT PRIMARY KEY, status TEXT NOT NULL,
+            consignee TEXT, updated_commit INTEGER NOT NULL
+        );
+        CREATE TABLE replica_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            applied_commit INTEGER NOT NULL DEFAULT 0,
+            applied_seq INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO replica_state VALUES (1, 1, 4, '2026-01-01T00:00:00+00:00');
+        INSERT INTO apply_log (commit_no, waybill_no, op, status, consignee)
+            VALUES (1, 'WB1', 'upsert', '已揽收', NULL),
+                   (1, 'WB2', 'upsert', '运输中', NULL);
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    conn = connect(db_path)
+    init_replica(conn)
+    rows = conn.execute(
+        "SELECT commit_no, row_seq, waybill_no FROM apply_log ORDER BY seq"
+    ).fetchall()
+    assert [(r["commit_no"], r["row_seq"], r["waybill_no"]) for r in rows] == [
+        (1, 1, "WB1"),
+        (1, 2, "WB2"),
+    ]
+    position = core.replica_position(conn)
+    assert position["last_failed_commit"] is None
+    conn.close()

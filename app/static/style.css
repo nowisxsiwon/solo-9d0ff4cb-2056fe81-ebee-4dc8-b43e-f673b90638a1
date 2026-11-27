@@ -76,6 +76,8 @@ h3 { font-size: 15px; margin: 22px 0 10px; }
   margin-bottom: 20px;
 }
 .pending-panel { border-color: #f2d49b; background: #fffdf7; }
+.blocked-panel { border-color: #f5c6c2; background: var(--bad-bg); }
+.error-text { color: var(--bad); font-size: 12px; word-break: break-all; }
 
 .hint { color: var(--muted); font-size: 13px; margin: -4px 0 14px; }
 .empty { color: var(--muted); padding: 10px 0; }
@@ -132,6 +134,7 @@ input:focus, select:focus { outline: 2px solid #c7d4ff; border-color: var(--bran
 }
 .pill-ok { background: var(--ok-bg); color: var(--ok); }
 .pill-warn { background: var(--warn-bg); color: var(--warn); }
+.pill-bad { background: var(--bad-bg); color: var(--bad); }
 .pill-head { background: #e5ebff; color: var(--brand-dark); }
 
 .section-miss { color: var(--bad); }

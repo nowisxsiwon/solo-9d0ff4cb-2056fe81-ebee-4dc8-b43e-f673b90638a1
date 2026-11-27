@@ -9,6 +9,12 @@ services:
       # A commit listed here has its waybill deltas silently dropped on the
       # replica, reproducing the sample "one waybill missed" defect.
       DROP_RULES: '{"3": ["WB1008"]}'
+      # Hard-failure injection: the listed waybill is written with an illegal
+      # op while that batch is applied, so SQLite rejects the row with a CHECK
+      # constraint error. Only the failing batch is rolled back (savepoint);
+      # earlier batches in the same merged transaction still commit. Leave
+      # empty to disable. Example: FAIL_RULES: '{"4": ["WB1003"]}'
+      FAIL_RULES: ""
       # Seed the sample waybill history on first boot (empty primary only).
       AUTO_SEED: "1"
       SECRET_KEY: local-dev-only

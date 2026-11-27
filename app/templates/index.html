@@ -12,7 +12,9 @@
     <div class="card-label">备库已应用</div>
     <div class="card-value">#{{ position.applied_commit }}</div>
     <div class="card-sub">
-      {% if position.applied_commit < head %}
+      {% if position.last_failed_commit %}
+        <span class="pill pill-bad">卡在第 {{ position.last_failed_commit }} 批</span>
+      {% elif position.applied_commit < head %}
         <span class="pill pill-warn">落后 {{ head - position.applied_commit }} 批</span>
       {% elif position.applied_commit == head %}
         <span class="pill pill-ok">已追平</span>
@@ -27,6 +29,20 @@
     <div class="card-sub">当前表行数 主库 {{ live_counts.primary }} / 备库 {{ live_counts.replica }}</div>
   </div>
 </section>
+
+{% if position.last_failed_commit %}
+<section class="panel blocked-panel">
+  <h2>推进受阻：第 {{ position.last_failed_commit }} 批</h2>
+  <p>
+    该批写入被 SQLite 数据约束拒绝，批内已写记录已全部撤销；
+    共用写事务的前面批次均已生效，备库停在提交
+    <strong>#{{ position.applied_commit }}</strong>。
+    {% if position.last_failed_waybill %}触发运单：<strong>{{ position.last_failed_waybill }}</strong>。{% endif %}
+  </p>
+  <p class="mono error-text">{{ position.last_failed_reason }}</p>
+  <p class="hint">记录时间 {{ position.last_failed_at }}。修复后再次推进将从第 {{ position.last_failed_commit }} 批继续。</p>
+</section>
+{% endif %}
 
 <div class="grid">
   <section class="panel">
@@ -71,7 +87,7 @@
 
   <section class="panel">
     <h2>推进备库</h2>
-    <p class="hint">备库按提交逐批应用主库增量，与主库写入互不影响。</p>
+    <p class="hint">多批积压合并到同一个 SQLite 写事务内推进：每批用保存点隔离，某批被约束拒绝时只回滚该批，前序批次照常生效，并从失败批号续跑。</p>
     <form method="post" action="{{ url_for('advance_replica') }}" class="form">
       <label>推进批数
         <input name="steps" type="number" min="1" max="1000" value="1">

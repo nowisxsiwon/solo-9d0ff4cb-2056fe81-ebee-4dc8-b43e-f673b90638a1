@@ -12,6 +12,7 @@ from .db import (
     init_primary,
     init_replica,
     parse_drop_rules,
+    parse_fail_rules,
 )
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +26,7 @@ def create_app(config: dict | None = None) -> Flask:
         PRIMARY_DB=os.environ.get("PRIMARY_DB", os.path.join(DEFAULT_DATA_DIR, "primary.db")),
         REPLICA_DB=os.environ.get("REPLICA_DB", os.path.join(DEFAULT_DATA_DIR, "replica.db")),
         DROP_RULES=os.environ.get("DROP_RULES"),
+        FAIL_RULES=os.environ.get("FAIL_RULES"),
         AUTO_SEED=os.environ.get("AUTO_SEED", "0") == "1",
         FAULTS=None,
     )
@@ -35,7 +37,12 @@ def create_app(config: dict | None = None) -> Flask:
         override = app.config.get("FAULTS")
         if override is not None:
             return override
-        return _faults_from_rules(app.config.get("DROP_RULES"))
+        merged = _faults_from_rules(app.config.get("DROP_RULES"))
+        for commit, waybills in parse_fail_rules(app.config.get("FAIL_RULES")).items():
+            merged.setdefault(commit, {})
+            for waybill_no in waybills:
+                merged[commit][waybill_no] = {"fail": True}
+        return merged
 
     # Connection-per-request keeps SQLite usage simple and safe across the two
     # independent database files.
@@ -128,15 +135,29 @@ def create_app(config: dict | None = None) -> Flask:
             steps = max(1, min(int(request.form.get("steps", "1")), 1000))
         except ValueError:
             steps = 1
-        applied_commits = []
         with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
-            for _ in range(steps):
-                result = core.advance_one(primary, replica, faults())
-                if not result.applied:
-                    break
-                applied_commits.append(result.commit_no)
-        if applied_commits:
-            flash(f"备库已前进到提交 #{applied_commits[-1]}（本次 {len(applied_commits)} 批）。", "success")
+            result = core.advance_many(primary, replica, steps, faults())
+
+        blocked = result.blocked
+        if blocked is not None:
+            target = f"运单 {blocked.waybill_no} " if blocked.waybill_no else ""
+            applied = len(result.applied_commits)
+            prefix = (
+                f"同事务内前 {applied} 批已生效；" if applied else ""
+            )
+            flash(
+                f"{prefix}第 {blocked.commit_no} 批写入被 SQLite 约束拒绝"
+                f"（{target}{blocked.error}），已撤销该批记录并停止推进。"
+                f"下次从第 {blocked.commit_no} 批继续。",
+                "error",
+            )
+        elif result.applied_commits:
+            flash(
+                f"备库已前进到提交 #{result.applied_commits[-1]}"
+                f"（本次 {len(result.applied_commits)} 批，"
+                f"{result.write_transactions} 个写事务）。",
+                "success",
+            )
         else:
             flash("备库已追平主库，无需推进。", "info")
         return redirect(_back_to(request, "index"))
@@ -190,11 +211,16 @@ def create_app(config: dict | None = None) -> Flask:
         hi = request.form.get("hi", "")
         with _open(primary_conn()) as primary, _open(replica_conn()) as replica:
             position = core.replica_position(replica)
-            while position["applied_commit"] < commit_no:
-                result = core.advance_one(primary, replica, faults())
-                if not result.applied:
-                    break
-                position = core.replica_position(replica)
+            if position["applied_commit"] < commit_no:
+                # One merged write transaction covers the whole catch-up; a
+                # constraint failure inside one batch stops at that batch and
+                # the reconcile page then reports "still pending".
+                core.advance_many(
+                    primary,
+                    replica,
+                    commit_no - position["applied_commit"],
+                    faults(),
+                )
         return redirect(url_for("reconcile_view", commit=commit_no, lo=lo, hi=hi))
 
     @app.post("/admin/reset-all")
